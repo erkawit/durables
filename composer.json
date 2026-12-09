@@ -5,6 +5,11 @@
     "php": ">=8.1",
     "mpdf/mpdf": "^8.2"
   },
+  "scripts": {
+    "post-install-cmd": [
+      "@php scripts/trim_mpdf_fonts.php"
+    ]
+  },
   "config": {
     "optimize-autoloader": true,
     "sort-packages": true
