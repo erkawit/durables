@@ -559,6 +559,21 @@ if (!function_exists('dispatchRequisitionPdfTelegram')) {
             }
         }
 
+        // ── Method C: Pure-PHP mPDF fallback (for Vercel Serverless / environments without Chrome) ──
+        if ((!$pdfPath || !file_exists($pdfPath)) && file_exists(__DIR__ . '/vendor/autoload.php')) {
+            try {
+                $mpdfOut = generateRequisitionPdfWithMpdf($pdo, $idOrCode, $sys_settings, $primaryCode);
+                if (!empty($mpdfOut['pdf_path']) && file_exists($mpdfOut['pdf_path'])) {
+                    $pdfPath = $mpdfOut['pdf_path'];
+                    $relativePdfPath = $mpdfOut['relative_path'] ?? '';
+                } elseif (!empty($mpdfOut['error'])) {
+                    $cliError .= ' mPDF: ' . $mpdfOut['error'];
+                }
+            } catch (Throwable $e) {
+                $cliError .= ' mPDF: ' . $e->getMessage();
+            }
+        }
+
         // Format Caption for Telegram
         $requesterText = implode(', ', array_slice($requesterNames, 0, 3));
         if (count($requesterNames) > 3) {
@@ -701,5 +716,194 @@ if (!function_exists('dispatchRequisitionPdfTelegram')) {
             'sent_targets' => $sentTargets,
             'errors' => $errors
         ];
+    }
+}
+
+if (!function_exists('generateRequisitionPdfWithMpdf')) {
+    /**
+     * Generate requisition PDF file using pure-PHP mPDF (works on Vercel Serverless without Chrome).
+     */
+    function generateRequisitionPdfWithMpdf($pdo, $idOrCode, $sys_settings = [], $primaryCode = '') {
+        require_once __DIR__ . '/vendor/autoload.php';
+
+        $rawCodes = array_values(array_filter(array_map('trim', explode(',', (string)$idOrCode))));
+        $numericIds = [];
+        $stringCodes = [];
+        foreach ($rawCodes as $c) {
+            if (is_numeric($c)) {
+                $numericIds[] = (int)$c;
+            } else {
+                $stringCodes[] = $c;
+            }
+        }
+
+        $whereParts = [];
+        $params = [];
+        if (!empty($stringCodes)) {
+            $inStr = implode(',', array_fill(0, count($stringCodes), '?'));
+            $whereParts[] = "r.last_approve IN ($inStr) OR r.request_name IN ($inStr)";
+            $params = array_merge($params, $stringCodes, $stringCodes);
+        }
+        if (!empty($numericIds)) {
+            $inNum = implode(',', array_fill(0, count($numericIds), '?'));
+            $whereParts[] = "r.id IN ($inNum)";
+            $params = array_merge($params, $numericIds);
+        }
+        if (empty($whereParts)) {
+            $whereParts[] = "r.last_approve = ? OR r.request_name = ?";
+            $params = [$idOrCode, $idOrCode];
+        }
+
+        $sql = "SELECT ri.qty, ri.approved_qty, ri.edit_reason,
+                       s.name as product_name, s.unit as product_unit, s.code as supply_code,
+                       r.id as request_id, r.request_name, r.request_date, r.last_approve, r.status,
+                       r.approver_head_date, r.approver_supply_date, r.approver_director_date,
+                       u.prefix, u.firstname, u.lastname, COALESCE(r.section, u.section) as section
+                FROM request_items ri
+                JOIN requests r ON ri.request_id = r.id
+                JOIN supplies s ON ri.supply_id = s.id
+                LEFT JOIN users u ON r.user_id = u.id
+                WHERE (" . implode(' OR ', $whereParts) . ")
+                  AND (ri.is_deleted IS NULL OR ri.is_deleted = 0)
+                ORDER BY r.id ASC, ri.id ASC";
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+        $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        if (empty($items)) {
+            return ['pdf_path' => '', 'error' => 'ไม่พบรายการวัสดุในใบเบิก'];
+        }
+
+        $first = $items[0];
+        $docCode = $primaryCode !== '' ? $primaryCode : ($first['last_approve'] ?: $first['request_name'] ?: (string)$first['request_id']);
+        $siteName = htmlspecialchars($sys_settings['site_name_th'] ?? 'ระบบเบิกจ่ายวัสดุ', ENT_QUOTES, 'UTF-8');
+        $sectionName = htmlspecialchars($first['section'] ?? '-', ENT_QUOTES, 'UTF-8');
+
+        $requesterSet = [];
+        foreach ($items as $it) {
+            $full = trim(($it['prefix'] ?? '') . ($it['firstname'] ?? '') . ' ' . ($it['lastname'] ?? ''));
+            if ($full !== '') {
+                $requesterSet[$full] = true;
+            }
+        }
+        $requesterStr = htmlspecialchars(!empty($requesterSet) ? implode(', ', array_keys($requesterSet)) : '-', ENT_QUOTES, 'UTF-8');
+
+        $thaiMonths = [1 => 'มกราคม', 2 => 'กุมภาพันธ์', 3 => 'มีนาคม', 4 => 'เมษายน', 5 => 'พฤษภาคม', 6 => 'มิถุนายน', 7 => 'กรกฎาคม', 8 => 'สิงหาคม', 9 => 'กันยายน', 10 => 'ตุลาคม', 11 => 'พฤศจิกายน', 12 => 'ธันวาคม'];
+        $reqTs = !empty($first['request_date']) ? strtotime($first['request_date']) : time();
+        $reqDateThai = date('j', $reqTs) . ' ' . $thaiMonths[(int)date('n', $reqTs)] . ' ' . (date('Y', $reqTs) + 543);
+        $appTs = !empty($first['approver_supply_date']) ? strtotime($first['approver_supply_date']) : time();
+        $appDateThai = date('j', $appTs) . ' ' . $thaiMonths[(int)date('n', $appTs)] . ' ' . (date('Y', $appTs) + 543);
+
+        $rowsHtml = '';
+        $totalReq = 0;
+        $totalApp = 0;
+        foreach ($items as $idx => $it) {
+            $reqQty = (int)$it['qty'];
+            $appQty = $it['approved_qty'] !== null ? (int)$it['approved_qty'] : $reqQty;
+            $totalReq += $reqQty;
+            $totalApp += $appQty;
+            $code = htmlspecialchars($it['supply_code'] ?? '-', ENT_QUOTES, 'UTF-8');
+            $name = htmlspecialchars($it['product_name'] ?? '-', ENT_QUOTES, 'UTF-8');
+            $unit = htmlspecialchars($it['product_unit'] ?? '-', ENT_QUOTES, 'UTF-8');
+            $rowsHtml .= "<tr>
+                <td align=\"center\">" . ($idx + 1) . "</td>
+                <td align=\"center\">{$code}</td>
+                <td>{$name}</td>
+                <td align=\"center\">{$reqQty}</td>
+                <td align=\"center\"><b>{$appQty}</b></td>
+                <td align=\"center\">{$unit}</td>
+            </tr>";
+        }
+
+        $safeDocCode = htmlspecialchars($docCode, ENT_QUOTES, 'UTF-8');
+        $html = "
+        <style>
+            body { font-family: garuda, sans-serif; font-size: 13pt; color: #111827; }
+            .header { text-align: center; margin-bottom: 12px; }
+            .title { font-size: 17pt; font-weight: bold; }
+            .subtitle { font-size: 12pt; color: #374151; }
+            .meta { width: 100%; margin-bottom: 12px; font-size: 12pt; }
+            .meta td { padding: 3px 4px; vertical-align: top; }
+            table.items { width: 100%; border-collapse: collapse; font-size: 12pt; }
+            table.items th, table.items td { border: 1px solid #374151; padding: 6px 8px; }
+            table.items th { background-color: #f3f4f6; font-weight: bold; text-align: center; }
+            .sign { width: 100%; margin-top: 28px; font-size: 12pt; }
+            .sign td { width: 50%; text-align: center; padding: 8px; }
+        </style>
+        <div class=\"header\">
+            <div class=\"title\">ใบเบิกพัสดุ / วัสดุสำนักงาน</div>
+            <div class=\"subtitle\">{$siteName}</div>
+        </div>
+        <table class=\"meta\">
+            <tr>
+                <td width=\"55%\"><b>เลขที่ใบเบิก:</b> {$safeDocCode}</td>
+                <td width=\"45%\"><b>วันที่ขอเบิก:</b> {$reqDateThai}</td>
+            </tr>
+            <tr>
+                <td><b>ส่วนงาน:</b> {$sectionName}</td>
+                <td><b>วันที่อนุมัติจ่าย:</b> {$appDateThai}</td>
+            </tr>
+            <tr>
+                <td colspan=\"2\"><b>ผู้ขอเบิก:</b> {$requesterStr}</td>
+            </tr>
+        </table>
+        <table class=\"items\">
+            <thead>
+                <tr>
+                    <th width=\"8%\">ลำดับ</th>
+                    <th width=\"16%\">รหัสวัสดุ</th>
+                    <th width=\"40%\">รายการวัสดุ</th>
+                    <th width=\"12%\">ขอเบิก</th>
+                    <th width=\"12%\">อนุมัติ</th>
+                    <th width=\"12%\">หน่วย</th>
+                </tr>
+            </thead>
+            <tbody>
+                {$rowsHtml}
+                <tr>
+                    <td colspan=\"3\" align=\"right\"><b>รวมทั้งหมด (" . count($items) . " รายการ)</b></td>
+                    <td align=\"center\"><b>{$totalReq}</b></td>
+                    <td align=\"center\"><b>{$totalApp}</b></td>
+                    <td align=\"center\">-</td>
+                </tr>
+            </tbody>
+        </table>
+        <table class=\"sign\">
+            <tr>
+                <td>
+                    ลงชื่อ .................................................... ผู้ขอเบิก<br>
+                    ({$requesterStr})<br>
+                    วันที่ {$reqDateThai}
+                </td>
+                <td>
+                    ลงชื่อ .................................................... ผู้อนุมัติจ่าย<br>
+                    (หัวหน้าส่วนคลัง / เจ้าหน้าที่พัสดุ)<br>
+                    วันที่ {$appDateThai}
+                </td>
+            </tr>
+        </table>";
+
+        $tempDir = sys_get_temp_dir() . '/mpdf';
+        if (!is_dir($tempDir)) {
+            @mkdir($tempDir, 0777, true);
+        }
+
+        $mpdf = new \Mpdf\Mpdf([
+            'mode' => 'utf-8',
+            'format' => 'A4',
+            'default_font' => 'garuda',
+            'tempDir' => $tempDir,
+            'margin_top' => 14,
+            'margin_bottom' => 14,
+            'margin_left' => 14,
+            'margin_right' => 14,
+        ]);
+        $mpdf->WriteHTML($html);
+
+        $safeFileBase = preg_replace('/[^a-zA-Z0-9_-]/', '_', $docCode);
+        $outPath = sys_get_temp_dir() . '/req_' . $safeFileBase . '_' . time() . '.pdf';
+        $mpdf->Output($outPath, \Mpdf\Output\Destination::FILE);
+
+        return ['pdf_path' => $outPath, 'relative_path' => ''];
     }
 }
