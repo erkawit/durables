@@ -982,7 +982,6 @@ function hasRole($needV, $role)
                     $sqlInt = "SELECT r.*, CONCAT(u.prefix, u.firstname, ' ', u.lastname) as fullname, u.section 
                                FROM requests r LEFT JOIN users u ON r.user_id = u.id 
                                WHERE r.status = 'pending_head' AND u.section = 'ส่วนคลัง' 
-                               GROUP BY r.section
                                ORDER BY r.request_date ASC";
                     $inventoryRequests = $pdo->query($sqlInt)->fetchAll();
 
